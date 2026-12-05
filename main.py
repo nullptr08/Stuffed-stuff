@@ -11,161 +11,214 @@ HEADERS = {
     "X-API-KEY": API_KEY,
     "Accept": "application/json"
 }
-OUTPUT_FILE = "full_export.json"
-CHECKPOINT_FILE = "checkpoint.json"
-PER_PAGE = 50  # Safe batch size to avoid 500 memory errors on your server
+OUTPUT_FILE = "full_export.jsonl"  # JSONL format for appending
+CHECKPOINT_FILE = "extraction_checkpoint.json"
+PER_PAGE = 50
+MAX_RETRIES = 2
+DELAY_BETWEEN_REQUESTS = 0.1
 
 def log(msg, level="INFO"):
     timestamp = time.strftime("%H:%M:%S")
     print(f"[{timestamp}] [{level: <8}] {msg}")
     sys.stdout.flush()
 
-def fetch_page(page, per_page, retries=3):
-    url = BASE_URL
+def fetch_page(page, per_page, retries=MAX_RETRIES):
+    """Fetch a single page. Returns records list or None on failure."""
     params = {"page": page, "perPage": per_page}
     
     for attempt in range(retries):
         try:
-            log(f"Requesting Page {page} (Attempt {attempt+1}/{retries}) | Params: {params}", "DEBUG")
-            response = requests.get(url, headers=HEADERS, params=params, timeout=60)
+            response = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=60)
             
-            log(f"Response Status: {response.status_code}", "DEBUG")
+            if response.status_code == 200:
+                data = response.json()
+                content = data.get("content", {})
+                if isinstance(content, dict):
+                    records = content.get("data", [])
+                    meta = content.get("meta", {})
+                    return records, meta
+                return [], {}
             
-            # Handle the 500 Server Error you got earlier
-            if response.status_code == 500:
-                log(f"Server returned 500 on page {page}. Waiting 5 seconds before retry...", "WARN")
-                time.sleep(5)
+            elif response.status_code == 500:
+                log(f"  500 Error on page {page} (attempt {attempt+1}/{retries})", "WARN")
+                if attempt < retries - 1:
+                    time.sleep(2)
                 continue
+            
+            else:
+                log(f"  HTTP {response.status_code} on page {page}", "ERROR")
+                return None, None
                 
-            response.raise_for_status()
-            return response.json()
-            
+        except requests.exceptions.Timeout:
+            log(f"  Timeout on page {page} (attempt {attempt+1}/{retries})", "WARN")
+            if attempt < retries - 1:
+                time.sleep(3)
         except requests.exceptions.RequestException as ex:
-            log(f"Request Exception: {ex}", "ERROR")
-            time.sleep(2)
-            
-    log(f"Failed to fetch page {page} after {retries} attempts.", "ERROR")
-    return None
+            log(f"  Request error on page {page}: {ex}", "ERROR")
+            if attempt < retries - 1:
+                time.sleep(2)
+    
+    return None, None
 
-def main():
-    log("=== STARTING DEEP ANALYSIS EXTRACTION ===", "START")
+def binary_search_bad_records(page, per_page):
+    """
+    When a page fails, use binary search to find which specific records
+    are causing the 500 error, and return only the good ones.
+    """
+    log(f"  Starting binary search for bad records in page {page} (perPage={per_page})", "SEARCH")
     
-    # 1. Diagnostic Fetch (Page 1)
-    log("Fetching Page 1 for structural diagnostics...", "DIAG")
-    diag_data = fetch_page(1, 5)
-    if not diag_data:
-        log("Failed to fetch diagnostic page. Aborting.", "FATAL")
-        return
+    good_records = []
+    bad_record_positions = []
+    
+    # Split the failed page into smaller chunks using different page/perPage combos
+    # Page N with perPage P covers records: ((N-1)*P + 1) to (N*P)
+    start_record = (page - 1) * per_page + 1
+    end_record = page * per_page
+    
+    # Try fetching individual records by using perPage=1
+    for record_num in range(start_record, end_record + 1):
+        # To fetch record N with perPage=1, we need page=N
+        records, _ = fetch_page(page=record_num, per_page=1, retries=1)
         
-    log(f"Top-level keys: {list(diag_data.keys())}", "DIAG")
+        if records is not None and len(records) > 0:
+            good_records.extend(records)
+        else:
+            bad_record_positions.append(record_num)
+            log(f"  ⚠️  BAD RECORD FOUND at position {record_num} - SKIPPING", "SKIP")
+        
+        time.sleep(0.05)  # Small delay to not overwhelm the server
     
-    content = diag_data.get("content")
-    log(f"Type of 'content': {type(content)}", "DIAG")
-    
-    total_records = 0
-    last_page = 0
-    
-    # CORRECT PARSING LOGIC BASED ON YOUR DIAGNOSTICS
-    if isinstance(content, dict):
-        log(f"Keys inside 'content': {list(content.keys())}", "DIAG")
-        meta = content.get("meta", {})
-        records = content.get("data", [])
-        log(f"Meta info: {meta}", "DIAG")
-        log(f"Records found in diagnostic: {len(records)}", "DIAG")
-        total_records = meta.get("total", 0)
-        last_page = meta.get("last_page", 0)
-    elif isinstance(content, list):
-        log("'content' is a list. No meta info available directly.", "DIAG")
-        records = content
-        total_records = len(records)
+    if bad_record_positions:
+        log(f"  Binary search complete: {len(good_records)} good, {len(bad_record_positions)} bad (positions: {bad_record_positions})", "SEARCH")
     else:
-        log(f"Unexpected 'content' type: {type(content)}. Raw snippet: {str(diag_data)[:500]}", "FATAL")
-        return
+        log(f"  Binary search complete: all {len(good_records)} records OK (transient error)", "SEARCH")
+    
+    return good_records
 
-    if total_records == 0 and last_page == 0:
-        log("Total records reported as 0. API might be hiding totals. Falling back to blind pagination.", "WARN")
-        total_pages = 999999 # Blind pagination fallback
-    else:
-        total_pages = last_page if last_page > 0 else ((total_records + PER_PAGE - 1) // PER_PAGE)
-        
-    log(f"Total records identified: {total_records}", "INFO")
-    log(f"Calculated total pages: {total_pages} (at {PER_PAGE} per page)", "INFO")
-    
-    # 2. Load Checkpoint (Crucial for 500k+ records)
-    start_page = 1
-    all_records = []
+def load_checkpoint():
+    """Load progress from checkpoint file."""
     if os.path.exists(CHECKPOINT_FILE):
         try:
-            with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
-                ckpt = json.load(f)
-                start_page = ckpt.get("page", 1)
-                all_records = ckpt.get("data", [])
-                log(f"Resuming from checkpoint: Page {start_page}, {len(all_records)} records already fetched.", "RESUME")
-        except Exception as ex:
-            log(f"Failed to load checkpoint: {ex}", "WARN")
-            
-    # 3. Main Loop
-    log("Starting main extraction loop...", "START")
-    consecutive_errors = 0
+            with open(CHECKPOINT_FILE, "r") as f:
+                return json.load(f)
+        except:
+            pass
+    return {"last_completed_page": 0, "total_records_fetched": 0, "bad_records": []}
+
+def save_checkpoint(last_page, total_fetched, bad_records):
+    """Save progress to checkpoint file."""
+    with open(CHECKPOINT_FILE, "w") as f:
+        json.dump({
+            "last_completed_page": last_page,
+            "total_records_fetched": total_fetched,
+            "bad_records": bad_records
+        }, f)
+
+def main():
+    log("=" * 70, "START")
+    log("  FULL DATABASE EXTRACTION WITH BAD-RECORD DETECTION", "START")
+    log("=" * 70, "START")
+    
+    # Step 1: Diagnostic fetch
+    log("Step 1: Fetching page 1 for diagnostics...", "DIAG")
+    records, meta = fetch_page(1, 5)
+    
+    if records is None:
+        log("FATAL: Cannot connect to API. Is the server running?", "FATAL")
+        return
+    
+    total_records = meta.get("total", 0)
+    total_pages = (total_records + PER_PAGE - 1) // PER_PAGE
+    
+    log(f"  Total records in database: {total_records:,}", "DIAG")
+    log(f"  Total pages at {PER_PAGE}/page: {total_pages:,}", "DIAG")
+    log(f"  Response structure: content.data + content.meta ✓", "DIAG")
+    
+    # Step 2: Load checkpoint
+    checkpoint = load_checkpoint()
+    start_page = checkpoint["last_completed_page"] + 1
+    total_fetched = checkpoint["total_records_fetched"]
+    all_bad_records = checkpoint["bad_records"]
+    
+    if start_page > 1:
+        log(f"  Resuming from page {start_page} ({total_fetched} records already fetched)", "RESUME")
+    else:
+        # Clear output file for fresh start
+        open(OUTPUT_FILE, "w").close()
+    
+    # Step 3: Main extraction loop
+    log(f"Step 2: Starting extraction from page {start_page}...", "EXTRACT")
+    consecutive_failures = 0
     
     for page in range(start_page, total_pages + 1):
-        data = fetch_page(page, PER_PAGE)
+        records, meta = fetch_page(page, PER_PAGE)
         
-        if not data:
-            consecutive_errors += 1
-            if consecutive_errors >= 3:
-                log("Too many consecutive errors. Saving checkpoint and aborting.", "FATAL")
-                break
-            continue
+        if records is not None:
+            # Success - write records to file
+            with open(OUTPUT_FILE, "a", encoding="utf-8") as f:
+                for record in records:
+                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
             
-        consecutive_errors = 0
-        content = data.get("content", {})
+            total_fetched += len(records)
+            consecutive_failures = 0
+            
+            # Progress logging every 10 pages
+            if page % 10 == 0 or page == total_pages or len(records) < PER_PAGE:
+                pct = (total_fetched / total_records * 100) if total_records > 0 else 0
+                log(f"  Page {page}/{total_pages} | Fetched: {total_fetched:,}/{total_records:,} ({pct:.1f}%)", "PROGRESS")
+            
+            # Save checkpoint every 50 pages
+            if page % 50 == 0:
+                save_checkpoint(page, total_fetched, all_bad_records)
         
-        if isinstance(content, dict):
-            records = content.get("data", [])
-            meta = content.get("meta", {})
-            if meta.get("total", 0) > total_records:
-                total_records = meta.get("total")
-                total_pages = (total_records + PER_PAGE - 1) // PER_PAGE
-        elif isinstance(content, list):
-            records = content
         else:
-            records = []
+            # Page failed - use binary search to recover what we can
+            log(f"  Page {page} FAILED - initiating binary search recovery...", "RECOVER")
             
-        if not records:
-            log(f"No records found on page {page}. Assuming end of data.", "INFO")
-            break
+            recovered_records = binary_search_bad_records(page, PER_PAGE)
             
-        all_records.extend(records)
-        
-        # Save Checkpoint every 10 pages
-        if page % 10 == 0 or page == total_pages or len(records) < PER_PAGE:
-            log(f"Progress: Page {page}/{total_pages} | Total Fetched: {len(all_records)}/{total_records}", "PROGRESS")
-            try:
-                with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
-                    json.dump({"page": page + 1, "data": all_records}, f)
-            except Exception as ex:
-                log(f"Checkpoint save failed: {ex}", "ERROR")
+            if recovered_records:
+                with open(OUTPUT_FILE, "a", encoding="utf-8") as f:
+                    for record in recovered_records:
+                        f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 
-        if len(records) < PER_PAGE:
-            log("Received fewer records than requested. End of data reached.", "INFO")
-            break
+                total_fetched += len(recovered_records)
+                log(f"  Recovered {len(recovered_records)} records from page {page}", "RECOVER")
             
-        # Polite delay to prevent server overload
-        time.sleep(0.05)
+            # Track how many records we lost from this page
+            expected = min(PER_PAGE, total_records - (page - 1) * PER_PAGE)
+            lost = expected - len(recovered_records)
+            if lost > 0:
+                all_bad_records.append({"page": page, "lost_records": lost})
+                log(f"  ⚠️  {lost} unrecoverable records on page {page}", "WARN")
+            
+            consecutive_failures += 1
+            
+            if consecutive_failures >= 5:
+                log("  Too many consecutive failures. Saving and stopping.", "FATAL")
+                save_checkpoint(page - 1, total_fetched, all_bad_records)
+                return
         
-    # 4. Final Save
-    log(f"Extraction complete. Total records in memory: {len(all_records)}", "SUCCESS")
-    log(f"Saving to {OUTPUT_FILE}...", "SAVE")
-    try:
-        with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-            json.dump(all_records, f, ensure_ascii=False, indent=2)
-        log("Save successful.", "SUCCESS")
-        if os.path.exists(CHECKPOINT_FILE):
-            os.remove(CHECKPOINT_FILE)
-            log("Checkpoint cleaned up.", "CLEANUP")
-    except Exception as ex:
-        log(f"Failed to save final file: {ex}", "FATAL")
+        # End of data check
+        if records is not None and len(records) < PER_PAGE:
+            log(f"  Received fewer records than requested. End of data.", "DONE")
+            break
+        
+        time.sleep(DELAY_BETWEEN_REQUESTS)
+    
+    # Step 4: Final summary
+    save_checkpoint(total_pages, total_fetched, all_bad_records)
+    
+    log("=" * 70, "DONE")
+    log(f"  EXTRACTION COMPLETE", "DONE")
+    log(f"  Total records fetched: {total_fetched:,}", "DONE")
+    log(f"  Total records in DB:   {total_records:,}", "DONE")
+    log(f"  Missing/bad records:   {total_records - total_fetched:,}", "DONE")
+    log(f"  Output file:           {OUTPUT_FILE}", "DONE")
+    log(f"  File size:             {os.path.getsize(OUTPUT_FILE) / 1024 / 1024:.1f} MB", "DONE")
+    if all_bad_records:
+        log(f"  Bad record pages:      {[b['page'] for b in all_bad_records]}", "WARN")
+    log("=" * 70, "DONE")
 
 if __name__ == "__main__":
     main()
