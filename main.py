@@ -1,74 +1,63 @@
 import requests
 import json
-import time
 
-# API Configuration discovered from frontend JS
 BASE_URL = "https://reg.sustech.edu/reg/public/api/students"
 HEADERS = {
     "X-API-KEY": "20151002xtq678635QBN35",
     "Accept": "application/json"
 }
 
-def download_all_students():
-    all_students = []
-    page = 1
-    per_page = 100  # Fetch 100 at a time to balance speed and memory
-    total_records = None
-    
-    print("🚀 Starting full database extraction (Paginated Mode)...")
-
-    while True:
-        params = {
-            "page": page,
-            "perPage": per_page
-        }
-        
-        try:
-            response = requests.get(BASE_URL, headers=HEADERS, params=params)
-            response.raise_for_status()
-            data = response.json()
-            
-            # Navigate the JSON structure found in your previous run
-            content = data.get("content", {})
-            meta = content.get("meta", {})
-            records = content.get("data", [])
-            
-            # Get total count from the first request
-            if total_records is None:
-                total_records = meta.get("total", 0)
-                print(f"📊 Total records in database: {total_records}")
-                if total_records == 0:
-                    print("⚠️ Database appears empty.")
-                    break
-            
-            # Break if no more records are returned
-            if not records:
-                print("✅ No more records to fetch.")
-                break
-            
-            # Add current page records to our master list
-            all_students.extend(records)
-            print(f"📥 Fetched page {page} ({len(records)} records). Progress: {len(all_students)}/{total_records}")
-            
-            # Safety break in case total_records is inaccurate
-            if len(all_students) >= total_records:
-                break
-                
-            page += 1
-            time.sleep(0.05)  # Tiny delay to be polite to the localhost server
-            
-        except requests.exceptions.RequestException as e:
-            print(f"❌ Error fetching page {page}: {e}")
-            break
-
-    # Save the complete dataset to a JSON file
-    output_file = "full_export.json"
+def test_endpoint(params, label):
+    print(f"\n{'='*20} TESTING: {label} {'='*20}")
     try:
-        with open(output_file, "w", encoding="utf-8") as f:
-            json.dump(all_students, f, indent=2, ensure_ascii=False)
-        print(f"\n🎉 Success! Downloaded {len(all_students)} records to '{output_file}'")
-    except IOError as e:
-        print(f"❌ Failed to write to file: {e}")
+        response = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=10)
+        print(f"Status Code: {response.status_code}")
+        
+        if response.status_code == 200:
+            try:
+                data = response.json()
+                # Print the top-level keys to understand the structure
+                print(f"Response Keys: {list(data.keys())}")
+                
+                # Check if it's paginated or a flat list
+                if 'content' in data:
+                    print(f"Content Type: {type(data['content'])}")
+                    if isinstance(data['content'], dict) and 'data' in data['content']:
+                        print(f"Records Found: {len(data['content']['data'])}")
+                        print(f"Meta Info: {data['content'].get('meta', {})}")
+                    elif isinstance(data['content'], list):
+                        print(f"Flat List Records: {len(data['content'])}")
+                elif 'data' in data:
+                     print(f"Direct Data Records: {len(data['data'])}")
+                
+                # Print the first record to see the schema
+                records = []
+                if 'content' in data and isinstance(data['content'], dict) and 'data' in data['content']:
+                    records = data['content']['data']
+                elif 'content' in data and isinstance(data['content'], list):
+                    records = data['content']
+                
+                if records:
+                    print(f"Sample Record Keys: {list(records[0].keys())[:5]}...")
+                    
+            except json.JSONDecodeError:
+                print("ERROR: Response is not valid JSON!")
+                print(response.text[:500])
+        else:
+            print(f"ERROR RESPONSE: {response.text[:500]}")
+            
+    except Exception as e:
+        print(f"CONNECTION ERROR: {e}")
 
-if __name__ == "__main__":
-    download_all_students()
+# Test 1: Default Pagination (Page 1)
+test_endpoint({"page": 1, "perPage": 5}, "Page 1 (Small Batch)")
+
+# Test 2: The Failing Page (Page 2)
+test_endpoint({"page": 2, "perPage": 5}, "Page 2 (Small Batch)")
+
+# Test 3: No Pagination (Flag used in frontend code)
+test_endpoint({"paginate": 0}, "No Pagination (Full Dump)")
+
+# Test 4: Single Record by ID (To check if specific records are broken)
+# Replace with a known student ID from your previous successful fetch
+test_endpoint({"studentno": "201336526"}, "Single Student Search")
