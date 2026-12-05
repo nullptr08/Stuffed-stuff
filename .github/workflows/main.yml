@@ -1,0 +1,41 @@
+
+name: Run Python Export
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run main.py
+        run: python main.py
+
+      - name: Install 7-Zip
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+
+      - name: Compress JSON
+        run: 7z a -t7z -mx=9 full_export.7z full_export.json
+
+      - name: Upload compressed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: full_export
+          path: full_export.7z
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
