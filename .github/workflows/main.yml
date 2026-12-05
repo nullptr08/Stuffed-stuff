@@ -42,7 +42,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y p7zip-full
 
       - name: Compress JSON
-        run: 7z a -t7z -mx=9 full_export.7z full_export.json
+        run: 7z a -t7z -mx=9 full_export.7z full_export.jsonl
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
